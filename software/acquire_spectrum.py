@@ -1,28 +1,32 @@
 
 """
-AS7343 spectral data acquisition.
+AS7343 spectral acquisition for the ST1 spectrophotometer.
 
-Runs on a Raspberry Pi connected to an AS7343 over I2C.
-Records all 12 wavelength-selective channels, broadband
-channels, acquisition timing, and sensor settings to CSV.
+Supports ambient measurements, transmission, 90-degree scattering,
+dark calibration, and water-reference measurements.
 
-Example:
-    python software/acquire_spectrum.py \
-        --label ambient --samples 20 --interval 1
+The two external illumination LEDs are controlled manually for now.
+
+All acquisitions are saved as timestamped CSV files.
 """
 
 import argparse
 import csv
+import math
+import re
+import sys
 import time
+import uuid
+
 from contextlib import suppress
 from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "experiments" / "raw"
 
-# Each channel is read from one of three measurement cycles.
 CHANNEL_BANKS = {
     "f1": 2,
     "f2": 1,
@@ -38,38 +42,83 @@ CHANNEL_BANKS = {
     "nir": 0,
 }
 
-VALID_GAINS = [
+VALID_GAINS = (
     0.5, 1, 2, 4, 8, 16, 32,
     64, 128, 256, 512, 1024, 2048
-]
+)
+
+
+def valid_identifier(value):
+    """Validate identifiers used in CSV metadata and filenames."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
+        raise argparse.ArgumentTypeError(
+            "Use 1-64 letters, numbers, underscores or hyphens; "
+            "the first character must be a letter or number."
+        )
+    return value
 
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Acquire AS7343 spectral data and save to CSV."
+        description="Acquire AS7343 spectra and save labelled CSV data."
     )
 
+    # Experiment identity
+    parser.add_argument(
+        "--mode",
+        choices=("ambient", "transmission", "scattering"),
+        default="ambient",
+        help="Optical measurement geometry."
+    )
+    parser.add_argument(
+        "--condition",
+        choices=("ambient", "sample", "reference", "dark"),
+        default="ambient",
+        help="Type of optical measurement."
+    )
+    parser.add_argument(
+        "--sample-id",
+        type=valid_identifier,
+        default=None,
+        help="Unique physical sample identifier."
+    )
+    parser.add_argument(
+        "--session-id",
+        type=valid_identifier,
+        default=None,
+        help="Identifier grouping one experimental session."
+    )
+    parser.add_argument(
+        "--calibration-id",
+        type=valid_identifier,
+        default=None,
+        help="Identifier linking runs to a calibration set."
+    )
+    parser.add_argument(
+        "--label",
+        type=valid_identifier,
+        default=None,
+        help="Optional descriptive filename label."
+    )
+    parser.add_argument(
+        "--notes",
+        default="",
+        help="Additional experimental notes."
+    )
+
+    # Acquisition settings
     parser.add_argument(
         "--samples",
         type=int,
         default=20,
-        help="Number of complete spectral acquisitions (default: 20)."
+        help="Number of full spectral acquisitions (default: 20)."
     )
-
     parser.add_argument(
         "--interval",
         type=float,
         default=1.0,
-        help="Minimum seconds between acquisition starts (default: 1)."
+        help="Minimum time between acquisition starts, in seconds."
     )
-
-    parser.add_argument(
-        "--label",
-        type=str,
-        default="ambient",
-        help="Experiment label, e.g. dark, reference, juice_10pct."
-    )
-
     parser.add_argument(
         "--gain",
         type=float,
@@ -77,45 +126,56 @@ def parse_args():
         default=1024,
         help="Sensor gain multiplier (default: 1024)."
     )
-
     parser.add_argument(
         "--integration-us",
         type=float,
         default=27800,
-        help="Integration time in microseconds (default: 27800)."
+        help="Integration time in microseconds."
     )
-
     parser.add_argument(
         "--measurement-ms",
         type=float,
         default=33.0,
-        help="Measurement time per sensor cycle in ms (default: 33)."
+        help="Measurement time per readout cycle in milliseconds."
     )
-
+    parser.add_argument(
+        "--timeout-s",
+        type=float,
+        default=5.0,
+        help="Hardware acquisition timeout in seconds."
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
-        help="Directory in which CSV files will be stored."
+        help="Root directory for raw CSV files."
     )
-
     parser.add_argument(
-        "--notes",
-        type=str,
-        default="",
-        help="Optional description of experimental conditions."
+        "--skip-led-confirmation",
+        action="store_true",
+        help="Skip the manual external LED confirmation prompt."
     )
 
     args = parser.parse_args()
 
+    # Validate numerical settings
     if args.samples < 1:
         parser.error("--samples must be at least 1.")
 
-    if not 0 <= args.interval < float("inf"):
+    if not math.isfinite(args.interval) or args.interval < 0:
         parser.error("--interval must be finite and non-negative.")
 
+    if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
+        parser.error("--timeout-s must be finite and positive.")
+
+    if not math.isfinite(args.integration_us):
+        parser.error("--integration-us must be finite.")
+
     if not 2.78 <= args.integration_us <= 182187.3:
-        parser.error("--integration-us must be between 2.78 and 182187.3.")
+        parser.error("--integration-us is outside the supported range.")
+
+    if not math.isfinite(args.measurement_ms):
+        parser.error("--measurement-ms must be finite.")
 
     if not 2.78 <= args.measurement_ms <= 711.68:
         parser.error("--measurement-ms must be between 2.78 and 711.68.")
@@ -123,28 +183,48 @@ def parse_args():
     if args.measurement_ms <= args.integration_us / 1000:
         parser.error("Measurement time must exceed integration time.")
 
-    import re
+    # Maintain backward-compatible ambient measurements
+    if args.mode == "ambient" or args.condition == "ambient":
+        if (args.mode, args.condition) != ("ambient", "ambient"):
+            parser.error(
+                "Ambient mode and ambient condition must be used together."
+            )
+    else:
+        if args.session_id is None:
+            parser.error("--session-id is required for optical experiments.")
 
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.label):
-        parser.error(
-            "--label may contain only letters, numbers, hyphens "
-            "and underscores, and must begin with a letter or number."
-        )
+        if args.condition == "sample" and args.sample_id is None:
+            parser.error("--sample-id is required for sample measurements.")
+
+    if args.session_id is None:
+        args.session_id = "exploratory"
+
+    if args.label is None:
+        args.label = args.condition
 
     return args
 
 
-def make_fieldnames():
+def fieldnames():
+    """Define the common CSV schema for all optical modes."""
     fields = [
+        "run_id",
+        "session_id",
+        "sample_id",
+        "calibration_id",
+        "mode",
+        "condition",
+        "label",
         "sample",
         "timestamp_utc",
         "elapsed_s",
         "acquisition_duration_s",
-        "label",
         "notes",
+        "external_led_control",
         "requested_gain",
         "integration_us",
         "measurement_ms",
+        "driver_version",
     ]
 
     fields.extend(CHANNEL_BANKS)
@@ -161,32 +241,43 @@ def make_fieldnames():
     return fields
 
 
-def make_record(sample, timestamp, elapsed, duration, banks, args):
+def make_record(args, run_id, sample, timestamp,
+                elapsed, duration, banks, driver_version):
+    """Convert the AS7343 three-bank output into one CSV row."""
+
     if len(banks) != 3:
-        raise RuntimeError(
-            f"Expected 3 AS7343 measurement cycles, got {len(banks)}."
+        raise ValueError(
+            f"Expected 3 measurement banks, received {len(banks)}."
         )
 
     record = {
+        "run_id": run_id,
+        "session_id": args.session_id,
+        "sample_id": args.sample_id or "",
+        "calibration_id": args.calibration_id or "",
+        "mode": args.mode,
+        "condition": args.condition,
+        "label": args.label,
         "sample": sample,
         "timestamp_utc": timestamp,
-        "elapsed_s": round(elapsed, 4),
-        "acquisition_duration_s": round(duration, 4),
-        "label": args.label,
+        "elapsed_s": round(elapsed, 5),
+        "acquisition_duration_s": round(duration, 5),
         "notes": args.notes,
+        "external_led_control": "manual_unverified",
         "requested_gain": args.gain,
         "integration_us": args.integration_us,
         "measurement_ms": args.measurement_ms,
+        "driver_version": driver_version,
     }
 
     for channel, bank_index in CHANNEL_BANKS.items():
         record[channel] = banks[bank_index][channel]
 
-    for i, bank in enumerate(banks, start=1):
-        record[f"vis_tl_{i}"] = bank["vis_tl"]
-        record[f"vis_br_{i}"] = bank["vis_br"]
-        record[f"gain_{i}"] = bank["gain"]
-        record[f"saturated_{i}"] = bank["saturated"]
+    for index, bank in enumerate(banks, start=1):
+        record[f"vis_tl_{index}"] = bank["vis_tl"]
+        record[f"vis_br_{index}"] = bank["vis_br"]
+        record[f"gain_{index}"] = bank["gain"]
+        record[f"saturated_{index}"] = bank["saturated"]
 
     record["saturated_any"] = any(
         bank["saturated"] for bank in banks
@@ -195,43 +286,91 @@ def make_record(sample, timestamp, elapsed, duration, banks, args):
     return record
 
 
-def main():
-    args = parse_args()
+def confirm_illumination(args):
+    """Prompt for the correct external LED state."""
 
-    # Import here so --help works on computers without the sensor.
-    from as7343 import AS7343
+    if args.mode == "ambient" or args.skip_led_confirmation:
+        return
 
-    print("\nInitialising AS7343...")
-
-    sensor = AS7343()
-
-    try:
-        sensor.stop_measurement()
-        sensor.set_channels(18)
-        sensor.set_gain(args.gain)
-        sensor.set_measurement_time(args.measurement_ms)
-        sensor.set_integration_time(args.integration_us)
-
-        # Use external illumination for the spectroscopy experiments.
-        sensor.set_illumination_led(False)
-
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-
-        filename = (
-            f"{args.label}_"
-            f"{datetime.now(timezone.utc):%Y%m%d_%H%M%S_%f}.csv"
+    if args.condition == "dark":
+        instruction = "Switch BOTH external LEDs OFF."
+    elif args.mode == "transmission":
+        instruction = (
+            "Switch transmission LED ON and scattering LED OFF."
+        )
+    else:
+        instruction = (
+            "Switch scattering LED ON and transmission LED OFF."
         )
 
-        output_path = args.output_dir / filename
+    print(f"\nRequired illumination: {instruction}")
+    input("Confirm the setup, then press Enter (Ctrl+C to cancel): ")
 
-        print(f"Experiment: {args.label}")
+
+def configure_sensor(sensor, args):
+    """Apply acquisition settings to the physical AS7343."""
+
+    sensor.stop_measurement()
+    sensor.set_channels(18)
+    sensor.set_gain(args.gain)
+    sensor.set_measurement_time(args.measurement_ms)
+    sensor.set_integration_time(args.integration_us)
+
+    # Disable the breakout board's built-in illumination LEDs.
+    # This does not control our two external optical sources.
+    sensor.set_illumination_led(False)
+
+
+def acquire_run(args, sensor=None):
+    """
+    Acquire one complete experimental run.
+
+    Can be called directly by run_sample.py in future.
+    Returns a summary containing the output path and run status.
+    """
+
+    run_id = (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        + "_"
+        + uuid.uuid4().hex[:8]
+    )
+
+    try:
+        driver_version = version("pimoroni-as7343")
+    except PackageNotFoundError:
+        driver_version = "unknown"
+
+    own_sensor = sensor is None
+
+    if own_sensor:
+        # Delayed import lets --help and syntax checks work on Windows.
+        from as7343 import AS7343
+        sensor = AS7343()
+
+    output_path = None
+    completed = 0
+    status = "complete"
+
+    try:
+        configure_sensor(sensor, args)
+
+        output_dir = args.output_dir / args.session_id
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        filename = (
+            f"{args.label}_{args.mode}_{args.condition}_"
+            f"{args.sample_id or 'calibration'}_{run_id}.csv"
+        )
+        output_path = output_dir / filename
+
+        print(f"\nRun ID: {run_id}")
+        print(f"Session: {args.session_id}")
+        print(f"Sample: {args.sample_id or 'N/A'}")
+        print(f"Mode: {args.mode}")
+        print(f"Condition: {args.condition}")
         print(f"Samples: {args.samples}")
-        print(f"Interval: {args.interval} s")
-        print(f"Gain: {args.gain}x")
-        print(f"Integration: {args.integration_us} us")
         print(f"Output: {output_path}\n")
 
-        completed = 0
         start = time.monotonic()
 
         with output_path.open(
@@ -239,16 +378,14 @@ def main():
         ) as file:
 
             writer = csv.DictWriter(
-                file,
-                fieldnames=make_fieldnames()
+                file, fieldnames=fieldnames()
             )
             writer.writeheader()
 
             try:
-                for sample in range(args.samples):
-                    # Schedule start times, accounting for acquisition.
-                    target_time = start + sample * args.interval
-                    remaining = target_time - time.monotonic()
+                for i in range(args.samples):
+                    target = start + i * args.interval
+                    remaining = target - time.monotonic()
 
                     if remaining > 0:
                         time.sleep(remaining)
@@ -258,43 +395,73 @@ def main():
                     ).isoformat(timespec="milliseconds")
 
                     acquisition_start = time.monotonic()
-
-                    banks = sensor.get_data()
-
+                    banks = sensor.get_data(timeout=args.timeout_s)
                     acquisition_end = time.monotonic()
 
                     record = make_record(
-                        sample=sample + 1,
+                        args=args,
+                        run_id=run_id,
+                        sample=i + 1,
                         timestamp=timestamp,
                         elapsed=acquisition_start - start,
                         duration=acquisition_end - acquisition_start,
                         banks=banks,
-                        args=args
+                        driver_version=driver_version,
                     )
 
                     writer.writerow(record)
                     file.flush()
-
                     completed += 1
 
                     print(
                         f"[{completed:03d}/{args.samples:03d}] "
-                        f"F3={record['f3']:>6}  "
-                        f"F6={record['f6']:>6}  "
-                        f"FZ={record['fz']:>6}  "
-                        f"Sat={record['saturated_any']}"
+                        f"F3={record['f3']} "
+                        f"F6={record['f6']} "
+                        f"FZ={record['fz']} "
+                        f"Saturated={record['saturated_any']}"
                     )
 
             except KeyboardInterrupt:
-                print("\nAcquisition interrupted by user.")
+                status = "interrupted"
+                print("\nAcquisition interrupted.")
 
-        print(f"\nSaved {completed} measurements.")
-        print(f"CSV file: {output_path}")
+            except Exception:
+                status = "failed"
+                print(
+                    f"\nAcquisition failed after {completed} readings.",
+                    file=sys.stderr
+                )
+                raise
 
     finally:
         with suppress(Exception):
             sensor.stop_measurement()
 
+    print(f"\nRun status: {status}")
+    print(f"Saved {completed} complete spectra.")
+    print(f"CSV: {output_path}")
+
+    return {
+        "run_id": run_id,
+        "session_id": args.session_id,
+        "sample_id": args.sample_id,
+        "mode": args.mode,
+        "condition": args.condition,
+        "csv_path": str(output_path),
+        "completed": completed,
+        "status": status,
+    }
+
+
+def main():
+    args = parse_args()
+    confirm_illumination(args)
+    result = acquire_run(args)
+
+    if result["status"] != "complete":
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
