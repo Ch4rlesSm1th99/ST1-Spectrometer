@@ -1,0 +1,84 @@
+{
+  "experiment": "batch_transfer",
+  "created_utc": "2026-12-15T13:12:41.002523+00:00",
+  "input_file": "C:\\Users\\charl\\PycharmProjects\\ST1-Spectrometer\\experiments\\processed\\features.csv",
+  "seed": 42,
+  "cv_folds": 3,
+  "test_size_requested": 0.25,
+  "group_column": "dilution_group",
+  "group_definition": "batch/juice/concentration; proxy, not verified independent preparation",
+  "split_rule": "Within each batch/juice stratum, randomly hold out rounded fraction of groups; seed fixed before fitting.",
+  "n_train": 49,
+  "n_train_groups": 18,
+  "n_test": {
+    "within_B1": 27,
+    "cross_B2": 68
+  },
+  "juice_classes": [
+    "Apple",
+    "Blackcurrant",
+    "Orange",
+    "Pineapple"
+  ],
+  "feature_sets": {
+    "transmission": [
+      "trans_A_f1",
+      "trans_A_f2",
+      "trans_A_fz",
+      "trans_A_f3",
+      "trans_A_f4",
+      "trans_A_f5",
+      "trans_A_fy",
+      "trans_A_fxl",
+      "trans_A_f6",
+      "trans_A_f7",
+      "trans_A_f8"
+    ],
+    "scattering": [
+      "scatter_f1",
+      "scatter_f2",
+      "scatter_fz",
+      "scatter_f3",
+      "scatter_f4",
+      "scatter_f5",
+      "scatter_fy",
+      "scatter_fxl",
+      "scatter_f6",
+      "scatter_f7",
+      "scatter_f8",
+      "scatter_nir"
+    ],
+    "combined": [
+      "trans_A_f1",
+      "trans_A_f2",
+      "trans_A_fz",
+      "trans_A_f3",
+      "trans_A_f4",
+      "trans_A_f5",
+      "trans_A_fy",
+      "trans_A_fxl",
+      "trans_A_f6",
+      "trans_A_f7",
+      "trans_A_f8",
+      "scatter_f1",
+      "scatter_f2",
+      "scatter_fz",
+      "scatter_f3",
+      "scatter_f4",
+      "scatter_f5",
+      "scatter_fy",
+      "scatter_fxl",
+      "scatter_f6",
+      "scatter_f7",
+      "scatter_f8",
+      "scatter_nir"
+    ]
+  },
+  "sklearn_version": "1.8.0",
+  "selection": {
+    "classifier": "training CV balanced accuracy",
+    "regressor": "training CV negative MAE"
+  },
+  "preprocessing": "training-fold median imputation and standardisation; NIR transmission excluded for weak blank; no prediction clipping",
+  "batch_transfer_note": "same B1 training subset for held-out B1 and all B2; B2 is not globally unseen across the separate pooled experiment"
+}

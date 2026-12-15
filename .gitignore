@@ -24,3 +24,19 @@ Thumbs.db
 # Temporary files
 *.log
 *.tmp
+
+# Local and generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.joblib
+/ST1_*.zip
+/software/build_features_original.py
+/report/figures/synthetic_demo/

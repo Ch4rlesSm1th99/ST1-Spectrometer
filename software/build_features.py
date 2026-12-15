@@ -21,6 +21,7 @@ Invalid features are left missing and documented in the QC report.
 import argparse
 import csv
 import math
+import re
 import statistics
 
 from collections import defaultdict
@@ -49,6 +50,7 @@ SAMPLE_COLUMNS = {
 RAW_COLUMNS = (
     set(CHANNELS)
     | {
+        "sample",
         "run_id", "session_id", "sample_id",
         "calibration_id", "mode", "condition",
         "requested_gain", "integration_us", "measurement_ms",
@@ -57,7 +59,7 @@ RAW_COLUMNS = (
 )
 
 FEATURE_COLUMNS = (
-    ["sample_id", "preparation_id", "batch_id",
+    ["sample_id", "preparation_id", "batch_id", "replicate_id", "dilution_group",
      "juice_type", "fraction_pct",
      "session_id", "calibration_id"]
     + [f"trans_A_{ch}" for ch in CHANNELS]
@@ -70,7 +72,9 @@ FEATURE_COLUMNS = (
 QC_COLUMNS = [
     "sample_id", "mode", "channel", "status",
     "net_reference_counts", "reference_noise_counts",
-    "feature_value", "sample_sd", "reference_sd", "dark_sd"
+    "feature_value", "sample_sd", "reference_sd", "dark_sd",
+    "sample_mean", "reference_mean", "dark_mean",
+    "dark_corrected_sample_counts", "sample_signal_se", "transmittance"
 ]
 
 
@@ -96,7 +100,7 @@ def parse_args():
         default=ROOT / "experiments/processed/feature_qc.csv"
     )
     parser.add_argument(
-        "--min-valid-readings", type=int, default=3
+        "--min-valid-readings", type=int, default=10
     )
     parser.add_argument(
         "--min-net-reference", type=float, default=10.0,
@@ -111,7 +115,15 @@ def parse_args():
         help="Skip samples without a complete pair of optical runs."
     )
 
+    parser.add_argument("--session-id", default="juice_20261213",
+                        help="Restrict processing to this experimental session.")
+    parser.add_argument("--discard-first", type=int, default=1,
+                        help="Number of initial spectra excluded from each run.")
+    parser.add_argument("--max-readings", type=int, default=10,
+                        help="Use this many post-warm-up readings; 0 uses all.")
     args = parser.parse_args()
+    if args.discard_first < 0 or args.max_readings < 0:
+        parser.error("Reading limits must be nonnegative.")
 
     if args.min_valid_readings < 2:
         parser.error("--min-valid-readings must be at least 2.")
@@ -175,7 +187,7 @@ def sensor_settings(row):
     )
 
 
-def summarise_run(manifest_row, min_valid):
+def summarise_run(manifest_row, min_valid, discard_first=0, max_readings=0):
     """Load and summarise one complete acquisition CSV."""
 
     raw_path = Path(manifest_row["csv_path"])
@@ -198,11 +210,14 @@ def summarise_run(manifest_row, min_valid):
             f"Incomplete or inconsistent acquisition: {raw_path}"
         )
 
+    if [int(row["sample"]) for row in raw] != list(range(1, completed + 1)):
+        raise ValueError(f"Nonconsecutive spectrum indices: {raw_path}")
+
     values = {ch: [] for ch in CHANNELS}
     settings = None
     excluded = 0
 
-    for row in raw:
+    for i, row in enumerate(raw):
         for field in (
             "run_id", "session_id", "sample_id",
             "calibration_id", "mode", "condition"
@@ -223,6 +238,10 @@ def summarise_run(manifest_row, min_valid):
             raise ValueError(
                 f"Sensor settings changed within run: {raw_path}"
             )
+
+        # Validate metadata and settings for the entire file, even unused rows.
+        if i < discard_first or (max_readings and i >= discard_first + max_readings):
+            continue
 
         if is_saturated(row):
             excluded += 1
@@ -290,14 +309,39 @@ def compatible_settings(sample, dark, reference):
 
 
 def build_features(args):
-    samples = read_table(
-        args.sample_manifest, SAMPLE_COLUMNS
-    )
-
     run_rows = read_table(
         args.run_manifest, RUN_COLUMNS
     )
 
+    run_rows = [r for r in run_rows if r["session_id"] == args.session_id]
+
+    if not args.sample_manifest.is_file() or args.sample_manifest.stat().st_size == 0:
+        # The measured IDs encode the original dilution labels.
+        samples = []
+        pattern = re.compile(r"(B[12])_([A-Za-z]+)_(\d{3})_(R\d{2})")
+        for sid in sorted({r["sample_id"] for r in run_rows
+                           if r["condition"] == "sample" and r["status"] == "complete"}):
+            match = pattern.fullmatch(sid)
+            if not match:
+                raise ValueError(f"Cannot infer sample metadata: {sid}")
+            batch, juice, fraction, replicate = match.groups()
+            juice = "Blackcurrant" if juice.lower() == "blackcurrent" else juice.capitalize()
+            if juice not in {"Apple", "Blackcurrant", "Cranberry", "Orange", "Pineapple"}:
+                raise ValueError(f"Unexpected juice type: {juice}")
+            samples.append({
+                "sample_id": sid, "juice_type": juice,
+                "fraction_pct": int(fraction), "batch_id": batch,
+                "replicate_id": replicate, "preparation_id": "",
+                "dilution_group": f"{batch}_{juice}_{fraction}",
+            })
+        if not samples:
+            raise ValueError("No complete sample runs found for selected session.")
+        # Keep original empty input intact; derived metadata is auditable.
+        derived_path = args.output.parent / "sample_manifest_derived.csv"
+        save_table(derived_path, list(samples[0]), samples)
+        print(f"Derived sample labels: {derived_path}")
+    else:
+        samples = read_table(args.sample_manifest, SAMPLE_COLUMNS)
     if not samples:
         raise ValueError("Sample manifest is empty.")
 
@@ -359,7 +403,7 @@ def build_features(args):
 
         if key not in cache:
             cache[key] = summarise_run(
-                run, args.min_valid_readings
+                run, args.min_valid_readings, args.discard_first, args.max_readings
             )
 
         return cache[key]
@@ -421,6 +465,8 @@ def build_features(args):
             "sample_id": sample_id,
             "preparation_id": sample_meta.get("preparation_id", ""),
             "batch_id": sample_meta.get("batch_id", ""),
+            "replicate_id": sample_meta.get("replicate_id", ""),
+            "dilution_group": sample_meta.get("dilution_group", ""),
             "juice_type": sample_meta["juice_type"],
             "fraction_pct": fraction,
             "session_id": session_id,
@@ -470,6 +516,11 @@ def build_features(args):
                 )
 
                 status = "ok"
+                sample_signal_se = math.hypot(
+                    sample["sd"][ch] / math.sqrt(sample["n"]),
+                    dark["sd"][ch] / math.sqrt(dark["n"])
+                )
+                transmittance = None
 
                 if mode == "transmission":
                     if (
@@ -484,7 +535,12 @@ def build_features(args):
                         value = None
                         status = "nonpositive_sample_signal"
 
+                    elif s - d < 3 * sample_signal_se:
+                        value = None
+                        status = "low_sample_signal"
+
                     else:
+                        transmittance = (s - d) / reference_net
                         value = absorbance(s, d, w)
                         if value < 0:
                             status = "negative_absorbance"
@@ -535,6 +591,12 @@ def build_features(args):
                         reference["sd"][ch], 6
                     ),
                     "dark_sd": round(dark["sd"][ch], 6),
+                    "sample_mean": s,
+                    "reference_mean": w,
+                    "dark_mean": d,
+                    "dark_corrected_sample_counts": s - d,
+                    "sample_signal_se": sample_signal_se,
+                    "transmittance": transmittance if transmittance is not None else "",
                 })
 
         output["n_trans_readings"] = get_summary(

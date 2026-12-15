@@ -1,0 +1,4 @@
+experiment,evaluation,feature_set,n_features,n_train,n_test,n_train_groups,n_test_groups,classification_accuracy,classification_balanced_accuracy,classification_macro_f1,regression_mae,regression_rmse,regression_r2,cv_balanced_accuracy,cv_regression_mae,best_logistic_C,best_ridge_alpha,dummy_accuracy,dummy_macro_f1,dummy_regression_mae
+pooled,test,transmission,11,131,31,59,13,0.61290323,0.60238095,0.60357143,18.228601,21.473448,0.4186228,0.56254209,24.797589,10,100,0.22580645,0.073684211,26.129032
+pooled,test,scattering,12,131,31,59,13,0.70967742,0.69285714,0.6731746,22.865002,27.727885,0.030633667,0.50867003,26.049444,10,10,0.22580645,0.073684211,26.129032
+pooled,test,combined,23,131,31,59,13,0.83870968,0.86309524,0.8461039,17.713223,22.718856,0.34923023,0.56341751,23.298716,10,100,0.22580645,0.073684211,26.129032

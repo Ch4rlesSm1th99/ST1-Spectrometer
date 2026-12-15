@@ -1,0 +1,16 @@
+experiment,evaluation,feature_set,juice_type,n_test,classification_recall,regression_mae
+pooled,test,transmission,Apple,7,1,33.408615
+pooled,test,transmission,Blackcurrant,6,1,21.680824
+pooled,test,transmission,Cranberry,3,0.33333333,4.2456368
+pooled,test,transmission,Orange,7,0.42857143,17.35655
+pooled,test,transmission,Pineapple,8,0.25,8.363576
+pooled,test,scattering,Apple,7,0.85714286,42.716284
+pooled,test,scattering,Blackcurrant,6,0.33333333,25.427613
+pooled,test,scattering,Cranberry,3,0.66666667,2.267918
+pooled,test,scattering,Orange,7,0.85714286,14.421389
+pooled,test,scattering,Pineapple,8,0.75,18.68524
+pooled,test,combined,Apple,7,1,32.944333
+pooled,test,combined,Blackcurrant,6,0.83333333,17.992907
+pooled,test,combined,Cranberry,3,1,1.7083397
+pooled,test,combined,Orange,7,0.85714286,14.991125
+pooled,test,combined,Pineapple,8,0.625,12.559904
